@@ -55,7 +55,9 @@ object SignalParser {
         return try {
             // 快速预筛选
             if (!rawLine.contains("+QENG: \"servingcell\"")) return null
-            if (rawLine.contains("\"SEARCH\"")) return null
+            if (rawLine.contains("\"SEARCH\"") ||
+                rawLine.contains("\"LIMSRV\"")
+            ) return null
 
             // 匹配 LTE
             if (rawLine.contains("\"LTE\"")) {

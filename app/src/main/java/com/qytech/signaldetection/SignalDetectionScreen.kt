@@ -1,5 +1,8 @@
 package com.qytech.signaldetection
 
+import android.Manifest
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -39,10 +42,13 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
-import com.qytech.signaldetection.model.Carrier
+import com.qytech.signaldetection.gnss.GnssInfo
+import java.util.Locale
 
 // ================== Colors ==================
 val DeepBlue = Color(0xFF0066FF)
@@ -55,12 +61,27 @@ val CardBg = Color(0xFFF5F7FA)
 fun SignalDetectionScreen(modifier: Modifier = Modifier) {
     val viewModel: SignalDetectionViewModel = viewModel()
     val context = LocalContext.current
-
+    val locationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { permissions ->
+        val granted = permissions.values.all { it }
+        if (granted) {
+            viewModel.initGnss(context)
+        }
+    }
     LaunchedEffect(Unit) {
         viewModel.initUsb(context)
+        locationPermissionLauncher.launch(
+            arrayOf(
+                Manifest.permission.ACCESS_FINE_LOCATION,
+                Manifest.permission.ACCESS_COARSE_LOCATION
+            )
+        )
     }
+    val gnssInfo by viewModel.gnssInfo.collectAsState()
+    val showGnssResult by viewModel.showGnssResult.collectAsState()
 
-    val selectedCarrier by viewModel.selectedCarrier.collectAsState()
+    val selectedSlotId by viewModel.selectedSlotId.collectAsState()
     val chartData by viewModel.chartData.collectAsState()
     val bestSignalCards by viewModel.bestSignalCards.collectAsState()
     val usbStatus by viewModel.usbStatus.collectAsState()
@@ -76,7 +97,11 @@ fun SignalDetectionScreen(modifier: Modifier = Modifier) {
 
             TopNavBar(statusText = usbStatus)
 
-            CarrierTabs(selectedCarrier = selectedCarrier) { viewModel.selectCarrier(it) }
+            SlotTabs(
+                selectedSlotId = selectedSlotId,
+                cards = bestSignalCards,
+                onSlotSelected = { viewModel.selectSlot(it) }
+            )
 
             Spacer(modifier = Modifier.height(16.dp))
             SignalChartArea(chartData = chartData)
@@ -86,6 +111,8 @@ fun SignalDetectionScreen(modifier: Modifier = Modifier) {
                 cards = bestSignalCards,
                 isDetecting = isDetecting,
                 targetCount = targetCount,
+                gnssInfo = gnssInfo,
+                showGnssResult = showGnssResult,
                 onCountChange = { viewModel.setTargetSampleCount(it) },
                 onStartClick = { viewModel.startReading() },
                 onStopClick = { viewModel.stopReading() }
@@ -122,27 +149,31 @@ fun TopNavBar(statusText: String) {
 }
 
 @Composable
-fun CarrierTabs(
-    selectedCarrier: Carrier,
-    onCarrierSelected: (Carrier) -> Unit
+fun SlotTabs(
+    selectedSlotId: String?,
+    cards: List<BestSignalCardData>,
+    onSlotSelected: (String) -> Unit
 ) {
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.SpaceEvenly
     ) {
-        Carrier.entries.forEach { carrier ->
-            val isSelected = carrier == selectedCarrier
+        cards.forEach { card ->
+            val isSelected = card.slotId == selectedSlotId
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 modifier = Modifier
-                    .clickable { onCarrierSelected(carrier) }
+                    .clickable { onSlotSelected(card.slotId) }
                     .padding(8.dp)
             ) {
                 Text(
-                    text = carrier.label,
+                    text = card.name,
                     color = if (isSelected) TextWhite else TextWhite.copy(alpha = 0.7f),
                     fontSize = 18.sp,
-                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal
+                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    textAlign = TextAlign.Center
                 )
                 if (isSelected) {
                     Spacer(modifier = Modifier.height(4.dp))
@@ -206,7 +237,9 @@ fun ColumnScope.BottomPanel(
     cards: List<BestSignalCardData>,
     isDetecting: Boolean,
     targetCount: Int,
-    isSampleCountSelector: Boolean = true,
+    gnssInfo: GnssInfo? = null,
+    showGnssResult : Boolean = false,
+    isSampleCountSelector: Boolean = false,
     onCountChange: (Int) -> Unit,
     onStartClick: () -> Unit,
     onStopClick: () -> Unit
@@ -223,12 +256,23 @@ fun ColumnScope.BottomPanel(
                 .fillMaxSize()
                 .padding(24.dp)
         ) {
-            Text(
-                text = "检测结果",
-                fontSize = 20.sp,
-                fontWeight = FontWeight.Bold,
-                color = Color.Black
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "检测结果",
+                    fontSize = 20.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = Color.Black
+                )
+
+                // 北斗信息显示区域
+                if (showGnssResult && gnssInfo != null) {
+                    BeiDouInfoBadge(gnssInfo)
+                }
+            }
             Spacer(modifier = Modifier.height(16.dp))
             LazyVerticalGrid(
                 columns = GridCells.Fixed(2),
@@ -242,15 +286,15 @@ fun ColumnScope.BottomPanel(
             }
 
             Spacer(modifier = Modifier.height(16.dp))
+            if (isSampleCountSelector) {
+                SampleCountSelector(
+                    currentCount = targetCount,
+                    enabled = !isDetecting,
+                    onSelect = onCountChange
+                )
 
-            SampleCountSelector(
-                currentCount = targetCount,
-                enabled = !isDetecting,
-                onSelect = onCountChange
-            )
-
-            Spacer(modifier = Modifier.height(16.dp))
-
+                Spacer(modifier = Modifier.height(16.dp))
+            }
             // 底部按钮
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -393,6 +437,61 @@ fun SignalCard(data: BestSignalCardData) {
                 Text(data.strength5G, fontWeight = FontWeight.Bold, fontSize = 14.sp)
             }
             Text("基站: ${data.station5G}", fontSize = 11.sp, color = Color.Gray)
+        }
+    }
+}
+
+@Composable
+fun BeiDouInfoBadge(
+    info: GnssInfo,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        color = Color(0xFFF0F7FF), // 浅蓝色背景
+        shape = RoundedCornerShape(8.dp),
+        border = BorderStroke(1.dp, Color(0xFFE0E0E0)),
+        modifier = modifier
+    ) {
+        Row(
+            modifier = Modifier
+                .padding(horizontal = 16.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.Center,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(8.dp)
+                    .background(
+                        if (info.satelliteCount > 0) Color(0xFF00E676) else Color.Gray,
+                        CircleShape
+                    )
+            )
+            Spacer(modifier = Modifier.width(6.dp))
+
+            Column {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = "北斗 BDS",
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = DeepBlue
+                    )
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text(
+                        text = "${info.beiDouSignalDb} dBHz (${info.satelliteCount}颗)",
+                        fontSize = 14.sp,
+                        color = Color.Black
+                    )
+                }
+
+                Text(
+                    text = "E:${String.format(Locale.getDefault(), "%.4f", info.longitude)} " +
+                            "N:${String.format(Locale.getDefault(), "%.4f", info.latitude)}",
+                    fontSize = 14.sp,
+                    color = Color.Gray,
+                    fontWeight = FontWeight.Medium
+                )
+            }
         }
     }
 }

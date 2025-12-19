@@ -4,6 +4,8 @@ import android.content.Context
 import androidx.compose.ui.graphics.Color
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.qytech.signaldetection.gnss.GnssHelper
+import com.qytech.signaldetection.gnss.GnssInfo
 import com.qytech.signaldetection.model.Carrier
 import com.qytech.signaldetection.parser.SignalParser
 import com.qytech.signaldetection.serial.UsbEvent
@@ -30,8 +32,9 @@ data class SignalSample(
 )
 
 data class BestSignalCardData(
-    val carrier: Carrier,
-    val name: String,          // "广电"
+    val slotId: String, // e.g. "D0"
+    var carrier: Carrier?, // Null if no signal/card
+    val name: String,          // "卡槽 1" or "卡槽 1 (移动)"
     val indicatorColor: Color,
 
     // 4G 数据
@@ -49,8 +52,8 @@ class SignalDetectionViewModel : ViewModel() {
 
     // ================== UI State ==================
 
-    private val _selectedCarrier = MutableStateFlow(Carrier.Telecom)
-    val selectedCarrier: StateFlow<Carrier> = _selectedCarrier.asStateFlow()
+    private val _selectedSlotId = MutableStateFlow<String?>("D0") // Default to first slot
+    val selectedSlotId: StateFlow<String?> = _selectedSlotId.asStateFlow()
 
     private val _chartData = MutableStateFlow<List<SignalBarData>>(emptyList())
     val chartData: StateFlow<List<SignalBarData>> = _chartData.asStateFlow()
@@ -73,17 +76,29 @@ class SignalDetectionViewModel : ViewModel() {
 
     private var isUsbConnected = false
 
-    // 采样缓存
+    // 采样缓存 Map<"D0_4G", List<SignalSample>>
     private val sampleBuffer = mutableMapOf<String, MutableList<SignalSample>>()
     private val moduleSampleCounts = mutableMapOf<String, Int>()
 
-    // 最终结果缓存
+    // 最终结果缓存 Map<"D0_4G", Int>
     private val finalResultCache = mutableMapOf<String, Int>()
+
+    private val _gnssInfo = MutableStateFlow(GnssInfo())
+    val gnssInfo: StateFlow<GnssInfo> = _gnssInfo.asStateFlow()
+    private val _showGnssResult = MutableStateFlow(false)
+    val showGnssResult: StateFlow<Boolean> = _showGnssResult.asStateFlow()
+    private var gnssHelper: GnssHelper? = null
 
     init {
         _chartData.value = getEmptyChartData()
     }
-
+    fun initGnss(context: Context) {
+        if (gnssHelper != null) return
+        gnssHelper = GnssHelper(context) { info ->
+            _gnssInfo.value = info
+        }
+        gnssHelper?.startListening()
+    }
     fun initUsb(context: Context) {
         if (usbSerialManager != null) return
         usbSerialManager = UsbSerialManager(context)
@@ -94,18 +109,24 @@ class SignalDetectionViewModel : ViewModel() {
                     is UsbEvent.Data -> handleSerialData(event.text)
                     is UsbEvent.Status -> {
                         _usbStatus.value = event.msg
-                        // ★ 简单的状态判断：根据日志内容判断连接状态
                         if (event.msg.contains("已连接")) {
                             isUsbConnected = true
                         }
                     }
 
                     is UsbEvent.Error -> {
-                        _usbStatus.value = "Error: ${event.msg}"
-                        isUsbConnected = false
-                        // 如果检测中途出错(如拔线)，强制停止检测状态
-                        if (_isDetectingFlow.value) {
-                            stopReadingInternal(calculateResult = false)
+                        // 如果是超时，则视为正常结束，并计算结果
+                        if (event.msg == "读取数据超时") {
+                            _usbStatus.value = "检测超时"
+                            if (_isDetectingFlow.value) {
+                                stopReadingInternal(calculateResult = true)
+                            }
+                        } else {
+                            _usbStatus.value = "错误: ${event.msg}"
+                            isUsbConnected = false
+                            if (_isDetectingFlow.value) {
+                                stopReadingInternal(calculateResult = false)
+                            }
                         }
                     }
                 }
@@ -126,10 +147,10 @@ class SignalDetectionViewModel : ViewModel() {
     fun startReading() {
         if (!isUsbConnected) {
             _usbStatus.value = "失败: USB未连接，请检查设备"
-            // 尝试重新连接
             usbSerialManager?.connect()
             return
         }
+        _showGnssResult.value = false
 
         _isDetectingFlow.value = true
         sampleBuffer.clear()
@@ -139,15 +160,9 @@ class SignalDetectionViewModel : ViewModel() {
         val target = _targetSampleCount.value
         _usbStatus.value = "开始采样 (目标: $target 次)..."
 
-        // 重置卡片显示
-        _bestSignalCards.update { list ->
-            list.map {
-                it.copy(
-                    strength4G = "...", station4G = "...",
-                    strength5G = "...", station5G = "..."
-                )
-            }
-        }
+        // 重置卡片显示为初始状态
+        _bestSignalCards.value = createInitialCards()
+
         // 重置图表
         _chartData.value = getEmptyChartData()
 
@@ -174,6 +189,7 @@ class SignalDetectionViewModel : ViewModel() {
         if (calculateResult) {
             _usbStatus.value = "检测完成"
             calculateFinalResults()
+            _showGnssResult.value = true
         } else {
             _usbStatus.value = "检测已中断"
         }
@@ -182,22 +198,37 @@ class SignalDetectionViewModel : ViewModel() {
     private fun handleSerialData(rawText: String) {
         if (!_isDetectingFlow.value) return
 
-        val modulePrefix = extractModulePrefix(rawText)
+        val modulePrefix = extractModulePrefix(rawText) ?: return
         val signal = SignalParser.parse(rawText) ?: return
 
+        // 更新卡槽对应的运营商和名称
+        _bestSignalCards.update { cards ->
+            cards.map { card ->
+                if (card.slotId == modulePrefix && card.carrier == null) {
+                    val slotNumber = card.slotId.last().digitToInt() + 1
+                    card.copy(
+                        carrier = signal.carrier,
+                        name = "卡槽 $slotNumber (${signal.carrier.label})"
+                    )
+                } else {
+                    card
+                }
+            }
+        }
+
         // 1. 存入缓存
-        val dataKey = "${signal.carrier.name}_${signal.rat}"
+        val dataKey = "${modulePrefix}_${signal.rat}"
         val sample = SignalSample(signal.signalStrength, signal.cellId)
         sampleBuffer.getOrPut(dataKey) { mutableListOf() }.add(sample)
 
         // 2. 计数
-        if (modulePrefix != null) {
-            val count = moduleSampleCounts.getOrDefault(modulePrefix, 0) + 1
-            moduleSampleCounts[modulePrefix] = count
+        val count = moduleSampleCounts.getOrDefault(modulePrefix, 0) + 1
+        moduleSampleCounts[modulePrefix] = count
 
-            val target = _targetSampleCount.value
-            _usbStatus.value = "采样 $modulePrefix: $count/$target"
-        }
+        val target = _targetSampleCount.value
+        val carrierName = signal.carrier.label
+        _usbStatus.value = "采样 $modulePrefix($carrierName): $count/$target"
+
 
         checkAutoStop()
     }
@@ -215,13 +246,11 @@ class SignalDetectionViewModel : ViewModel() {
     }
 
     private fun calculateFinalResults() {
-        val carriers = listOf(Carrier.Broadnet, Carrier.Mobile, Carrier.Unicom, Carrier.Telecom)
-        val rats = listOf("4G", "5G")
-
         _bestSignalCards.update { currentList ->
             currentList.map { card ->
-                val key4G = "${card.carrier.name}_4G"
-                val key5G = "${card.carrier.name}_5G"
+                val slotId = card.slotId
+                val key4G = "${slotId}_4G"
+                val key5G = "${slotId}_5G"
 
                 val result4G = computeFinalSample(sampleBuffer[key4G])
                 val result5G = computeFinalSample(sampleBuffer[key5G])
@@ -239,7 +268,7 @@ class SignalDetectionViewModel : ViewModel() {
         }
 
         // 刷新图表回显
-        updateChartWithFinalResults(_selectedCarrier.value)
+        updateChartWithFinalResults(_selectedSlotId.value)
     }
 
     private fun computeFinalSample(samples: List<SignalSample>?): Pair<Int, String>? {
@@ -265,9 +294,13 @@ class SignalDetectionViewModel : ViewModel() {
         return Pair(avgStrength, finalCellId)
     }
 
-    private fun updateChartWithFinalResults(carrier: Carrier) {
-        val val4G = finalResultCache["${carrier.name}_4G"]
-        val val5G = finalResultCache["${carrier.name}_5G"]
+    private fun updateChartWithFinalResults(slotId: String?) {
+        if (slotId == null) {
+            _chartData.value = getEmptyChartData()
+            return
+        }
+        val val4G = finalResultCache["${slotId}_4G"]
+        val val5G = finalResultCache["${slotId}_5G"]
 
         val types = listOf("5G", "4G", "3G", "2G")
         val newBarData = types.map { type ->
@@ -289,15 +322,17 @@ class SignalDetectionViewModel : ViewModel() {
         _chartData.value = newBarData
     }
 
-    fun selectCarrier(carrier: Carrier) {
-        _selectedCarrier.update { carrier }
+    fun selectSlot(slotId: String) {
+        _selectedSlotId.update { slotId }
 
         if (!_isDetectingFlow.value) {
-            updateChartWithFinalResults(carrier)
+            updateChartWithFinalResults(slotId)
         } else {
+            // 在检测期间，不切换图表，或者显示空图表
             _chartData.value = getEmptyChartData()
         }
     }
+
 
     private fun getEmptyChartData(): List<SignalBarData> {
         val types = listOf("5G", "4G", "3G", "2G")
@@ -312,22 +347,23 @@ class SignalDetectionViewModel : ViewModel() {
     }
 
     private fun extractModulePrefix(text: String): String? {
-        val regex = Regex("""^(D[0-9]):""")
+        val regex = Regex("""^([A-Z][0-9]):""") // D0: -> D0
         return regex.find(text)?.groupValues?.get(1)
     }
 
     private fun createInitialCards(): List<BestSignalCardData> {
-        val colors = mapOf(
-            Carrier.Broadnet to Color(0xFF2196F3),
-            Carrier.Mobile to Color(0xFF00E676),
-            Carrier.Unicom to Color(0xFFFFC107),
-            Carrier.Telecom to Color(0xFF00B0FF)
+        val colors = listOf(
+            Color(0xFF2196F3),
+            Color(0xFF00E676),
+            Color(0xFFFFC107),
+            Color(0xFF00B0FF)
         )
-        return listOf(Carrier.Broadnet, Carrier.Mobile, Carrier.Unicom, Carrier.Telecom).map {
+        return (0..3).map { index ->
             BestSignalCardData(
-                carrier = it,
-                name = it.label,
-                indicatorColor = colors[it] ?: Color.Gray
+                slotId = "D$index",
+                carrier = null,
+                name = "卡槽 ${index + 1}",
+                indicatorColor = colors[index]
             )
         }
     }
@@ -335,5 +371,6 @@ class SignalDetectionViewModel : ViewModel() {
     override fun onCleared() {
         super.onCleared()
         usbSerialManager?.disconnect()
+        gnssHelper?.stopListening()
     }
 }

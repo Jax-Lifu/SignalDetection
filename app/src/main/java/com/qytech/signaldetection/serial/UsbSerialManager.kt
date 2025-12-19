@@ -34,6 +34,7 @@ class UsbSerialManager(private val context: Context) {
         private const val LOOP_DELAY_MILLIS = 500L
         private const val READ_BUFFER_SIZE = 1024
         private const val MAX_STRING_BUFFER_SIZE = 1024 * 10
+        private const val READ_INACTIVITY_TIMEOUT_MILLIS = 10000L // 10秒超时
     }
 
     private val scope: CoroutineScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
@@ -77,6 +78,7 @@ class UsbSerialManager(private val context: Context) {
 
             val buffer = ByteArray(READ_BUFFER_SIZE)
             val stringBuilder = StringBuilder()
+            var lastDataReceivedTime = System.currentTimeMillis()
 
             while (isActive) {
                 try {
@@ -84,6 +86,7 @@ class UsbSerialManager(private val context: Context) {
                     val len = port.read(buffer, READ_WAIT_MILLIS)
 
                     if (len > 0) {
+                        lastDataReceivedTime = System.currentTimeMillis() // 收到数据，重置计时器
                         stringBuilder.append(String(buffer, 0, len))
 
                         stringBuilder.drainLines { line ->
@@ -93,6 +96,13 @@ class UsbSerialManager(private val context: Context) {
                         if (stringBuilder.length > MAX_STRING_BUFFER_SIZE) {
                             stringBuilder.clear()
                         }
+                    }
+
+                    // 检查是否超时
+                    if (System.currentTimeMillis() - lastDataReceivedTime > READ_INACTIVITY_TIMEOUT_MILLIS) {
+                        Timber.w("读取数据超时")
+                        _events.emit(UsbEvent.Error("读取数据超时"))
+                        break // 退出循环
                     }
                 } catch (e: IOException) {
                     Timber.e(e, "读取异常")
